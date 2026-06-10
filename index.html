@@ -1,0 +1,555 @@
+import { useState, useEffect, useRef, useMemo } from "react";
+
+const WORD_LISTS = {
+  "Pre-K": ["a","and","away","big","blue","can","come","down","find","for","funny","go","help","here","in","is","it","jump","little","look","make","me","my","not","one","play","red","run","said","see","the","three","to","two","up","we","where","yellow","you"],
+  "Kindergarten": ["all","am","are","at","ate","be","black","brown","but","came","did","do","eat","four","get","good","have","he","into","like","must","new","no","now","on","our","out","please","pretty","ran","ride","saw","say","she","so","soon","that","there","they","this","too","under","want","was","well","went","what","white","who","will","with","yes"],
+  "1st Grade": ["after","again","an","any","as","ask","by","could","every","fly","from","give","going","had","has","her","him","his","how","just","know","let","live","may","of","old","once","open","over","put","round","some","stop","take","thank","them","think","walk","were","when"],
+  "2nd Grade": ["always","around","because","been","before","best","both","buy","call","cold","does","don't","fast","first","five","found","gave","goes","green","its","made","many","off","or","pull","read","right","sing","sit","sleep","tell","their","these","those","upon","us","use","very","wash","which","why","wish","work","would","write","your"]
+};
+
+const GRADE_META = {
+  "Pre-K":       { emoji: "🌱", color: "#4ADE80", bg: "rgba(74,222,128,0.12)" },
+  "Kindergarten":{ emoji: "🌟", color: "#60A5FA", bg: "rgba(96,165,250,0.12)" },
+  "1st Grade":   { emoji: "🚀", color: "#FBBF24", bg: "rgba(251,191,36,0.12)" },
+  "2nd Grade":   { emoji: "🏆", color: "#A855F7", bg: "rgba(168,85,247,0.12)" }
+};
+
+const STAR_COLORS = { 3: "#FBBF24", 2: "#60A5FA", 1: "#94A3B8" };
+
+function shuffle(arr) { return [...arr].sort(() => Math.random() - 0.5); }
+
+const STAR_POSITIONS = Array.from({ length: 35 }, (_, i) => ({
+  id: i,
+  x: (i * 37.3) % 100,
+  y: (i * 53.7) % 100,
+  size: (i % 3) + 1.5,
+  delay: (i * 0.27) % 3
+}));
+
+export default function SpellingQuest() {
+  const [screen, setScreen]           = useState("home");
+  const [selectedGrade, setGrade]     = useState(null);
+  const [wordQueue, setWordQueue]     = useState([]);
+  const [idx, setIdx]                 = useState(0);
+  const [phase, setPhase]             = useState("show"); // show | spell | feedback
+  const [input, setInput]             = useState("");
+  const [attempts, setAttempts]       = useState(0);
+  const [feedback, setFeedback]       = useState(null); // {correct, stars, revealed}
+  const [sessionResults, setResults]  = useState([]);
+  const [progress, setProgress]       = useState({});
+  const [hintText, setHintText]       = useState("");
+  const [aiMsg, setAiMsg]             = useState("");
+  const [aiLoading, setAiLoading]     = useState(false);
+  const [confetti, setConfetti]       = useState([]);
+  const [inputClass, setInputClass]   = useState("");
+
+  const inputRef = useRef(null);
+  const timerRef = useRef(null);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const r = await window.storage.get("spelling-quest-v1");
+        if (r) setProgress(JSON.parse(r.value));
+      } catch (_) {}
+    })();
+  }, []);
+
+  const saveProgress = async (p) => {
+    try { await window.storage.set("spelling-quest-v1", JSON.stringify(p)); } catch (_) {}
+  };
+
+  const speak = (text, rate = 0.8) => {
+    if (!window.speechSynthesis) return;
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.rate = rate; u.pitch = 1.05;
+    window.speechSynthesis.speak(u);
+  };
+
+  const spellOut = (word) => {
+    if (!window.speechSynthesis) return;
+    window.speechSynthesis.cancel();
+    const u1 = new SpeechSynthesisUtterance(word); u1.rate = 0.7;
+    window.speechSynthesis.speak(u1);
+    setTimeout(() => {
+      const u2 = new SpeechSynthesisUtterance(word.split("").join(" . ")); u2.rate = 0.55;
+      window.speechSynthesis.speak(u2);
+    }, 1200);
+  };
+
+  const launchConfetti = () => {
+    const pieces = Array.from({ length: 22 }, (_, i) => ({
+      id: i,
+      x: 10 + (i * 4.1) % 80,
+      color: ["#FBBF24","#F43F5E","#4ADE80","#60A5FA","#A855F7","#FB923C"][i % 6],
+      delay: (i * 0.05),
+      size: 7 + (i % 5)
+    }));
+    setConfetti(pieces);
+    setTimeout(() => setConfetti([]), 2200);
+  };
+
+  const startPractice = (grade) => {
+    clearTimeout(timerRef.current);
+    window.speechSynthesis?.cancel();
+    const words = shuffle(WORD_LISTS[grade]).slice(0, 10);
+    setGrade(grade); setWordQueue(words); setIdx(0);
+    setResults([]); setPhase("show"); setInput("");
+    setAttempts(0); setFeedback(null); setHintText(""); setAiMsg("");
+    setScreen("practice");
+    spellOut(words[0]);
+    timerRef.current = setTimeout(() => {
+      setPhase("spell");
+      setTimeout(() => inputRef.current?.focus(), 80);
+    }, 3500);
+  };
+
+  const currentWord = wordQueue[idx] || "";
+
+  const advanceWord = (results) => {
+    const next = idx + 1;
+    if (next >= wordQueue.length) {
+      fetchSessionMsg(results);
+      setScreen("results");
+    } else {
+      setIdx(next); setPhase("show"); setInput("");
+      setAttempts(0); setFeedback(null); setHintText(""); setInputClass("");
+      spellOut(wordQueue[next]);
+      timerRef.current = setTimeout(() => {
+        setPhase("spell");
+        setTimeout(() => inputRef.current?.focus(), 80);
+      }, 3500);
+    }
+  };
+
+  const handleSubmit = () => {
+    if (!input.trim() || phase !== "spell") return;
+    const correct = input.trim().toLowerCase() === currentWord.toLowerCase();
+    const newAttempts = attempts + 1;
+
+    if (correct) {
+      const stars = newAttempts === 1 ? 3 : newAttempts === 2 ? 2 : 1;
+      setFeedback({ correct: true, stars });
+      setInputClass("correct");
+      setPhase("feedback");
+      speak("Amazing!");
+      launchConfetti();
+
+      const np = { ...progress };
+      if (!np[selectedGrade]) np[selectedGrade] = {};
+      const prev = np[selectedGrade][currentWord] || { stars: 0 };
+      np[selectedGrade][currentWord] = { stars: Math.max(prev.stars, stars) };
+      setProgress(np); saveProgress(np);
+
+      const newResults = [...sessionResults, { word: currentWord, correct: true, stars }];
+      setResults(newResults);
+      setTimeout(() => { setFeedback(null); setInputClass(""); advanceWord(newResults); }, 2000);
+    } else {
+      setInputClass("wrong");
+      setTimeout(() => setInputClass(""), 500);
+
+      if (newAttempts >= 3) {
+        const newResults = [...sessionResults, { word: currentWord, correct: false, stars: 0 }];
+        setResults(newResults);
+        setFeedback({ correct: false, revealed: true });
+        setPhase("feedback");
+        speak(`The word is ${currentWord}`);
+        setTimeout(() => { setFeedback(null); setInputClass(""); advanceWord(newResults); }, 2800);
+      } else {
+        setAttempts(newAttempts);
+        setInput("");
+        speak("Try again!");
+        if (newAttempts === 2) fetchHint(currentWord);
+        setTimeout(() => inputRef.current?.focus(), 80);
+      }
+    }
+  };
+
+  const fetchHint = async (word) => {
+    try {
+      const res = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-20250514", max_tokens: 80,
+          system: "You help kids ages 4–8 learn sight words. Respond with ONE short, playful sentence (max 10 words) that uses the given word naturally as a clue. Just the sentence, nothing else.",
+          messages: [{ role: "user", content: `Give a fun hint sentence using the word: "${word}"` }]
+        })
+      });
+      const d = await res.json();
+      setHintText(d.content?.[0]?.text?.trim() || "");
+    } catch (_) {}
+  };
+
+  const fetchSessionMsg = async (results) => {
+    setAiLoading(true);
+    const correct = results.filter(r => r.correct).length;
+    try {
+      const res = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-20250514", max_tokens: 120,
+          system: "You are a warm, enthusiastic teacher cheering on a homeschool child (ages 4–8) who just practiced spelling sight words. Write 2 upbeat sentences of praise. Use simple words. Include 1–2 emojis. Just the message, nothing else.",
+          messages: [{ role: "user", content: `The child got ${correct} out of ${results.length} correct on ${selectedGrade} sight words.` }]
+        })
+      });
+      const d = await res.json();
+      setAiMsg(d.content?.[0]?.text?.trim() || "");
+    } catch (_) {
+      setAiMsg("You did an amazing job today! Keep practicing and you'll be a spelling superstar! 🌟");
+    }
+    setAiLoading(false);
+  };
+
+  const totalStars = (grade) =>
+    Object.values(progress[grade] || {}).reduce((s, w) => s + (w.stars || 0), 0);
+
+  const css = `
+    @import url('https://fonts.googleapis.com/css2?family=Baloo+2:wght@400;600;700;800&family=Nunito:wght@400;600;700;800&display=swap');
+    *{box-sizing:border-box;margin:0;padding:0;}
+    body{background:#080D1A;font-family:'Nunito',sans-serif;color:#F1F5F9;min-height:100vh;}
+    .app{min-height:100vh;background:linear-gradient(160deg,#080D1A 0%,#0F1729 40%,#130D24 100%);padding:18px 16px 40px;position:relative;overflow:hidden;}
+    .glow{position:fixed;pointer-events:none;}
+    .glow1{top:-20%;left:-10%;width:60vw;height:60vw;background:radial-gradient(circle,rgba(168,85,247,0.07) 0%,transparent 70%);}
+    .glow2{bottom:-10%;right:-10%;width:50vw;height:50vw;background:radial-gradient(circle,rgba(251,191,36,0.06) 0%,transparent 70%);}
+    .star-bg{position:fixed;inset:0;pointer-events:none;overflow:hidden;}
+    .s{position:absolute;border-radius:50%;background:white;animation:tw 3s ease-in-out infinite;}
+    @keyframes tw{0%,100%{opacity:.15;transform:scale(1);}50%{opacity:.7;transform:scale(1.4);}}
+    .wrap{max-width:480px;margin:0 auto;position:relative;z-index:2;}
+
+    /* HOME */
+    .home-top{text-align:center;padding:28px 0 24px;}
+    .logo-icon{font-size:3.2rem;line-height:1;margin-bottom:8px;filter:drop-shadow(0 0 16px rgba(251,191,36,0.5));}
+    .title{font-family:'Baloo 2',cursive;font-size:2.6rem;font-weight:800;background:linear-gradient(135deg,#FBBF24 0%,#F97316 60%,#EF4444 100%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;line-height:1.1;}
+    .subtitle{font-size:.9rem;color:#64748B;font-weight:700;margin-top:6px;letter-spacing:.02em;}
+    .grade-list{display:grid;gap:12px;margin-top:8px;}
+    .grade-card{display:flex;align-items:center;gap:14px;background:rgba(15,23,42,0.7);border:1.5px solid rgba(255,255,255,0.07);border-radius:20px;padding:18px 20px;cursor:pointer;transition:all .2s;backdrop-filter:blur(12px);}
+    .grade-card:hover{transform:translateY(-2px);background:rgba(20,30,55,0.9);box-shadow:0 8px 28px rgba(0,0,0,0.3);}
+    .g-emoji{font-size:2rem;flex-shrink:0;}
+    .g-info{flex:1;}
+    .g-name{font-family:'Baloo 2',cursive;font-size:1.15rem;font-weight:700;margin-bottom:4px;}
+    .g-meta{font-size:.78rem;color:#475569;font-weight:700;}
+    .g-stars{font-size:.85rem;min-width:48px;text-align:right;}
+    .prog-btn{width:100%;margin-top:14px;padding:14px;background:rgba(15,23,42,0.6);border:1.5px solid rgba(255,255,255,0.08);border-radius:14px;color:#64748B;font-family:'Baloo 2',cursive;font-size:1rem;font-weight:700;cursor:pointer;transition:all .2s;}
+    .prog-btn:hover{color:#94A3B8;border-color:rgba(255,255,255,0.14);}
+
+    /* PRACTICE */
+    .prac-hdr{display:flex;align-items:center;gap:12px;padding-bottom:20px;}
+    .back{background:rgba(15,23,42,0.7);border:1.5px solid rgba(255,255,255,0.08);border-radius:11px;padding:8px 14px;color:#64748B;cursor:pointer;font-family:'Nunito',sans-serif;font-weight:800;font-size:.85rem;transition:all .2s;flex-shrink:0;}
+    .back:hover{color:#CBD5E1;border-color:rgba(255,255,255,0.15);}
+    .pb-track{flex:1;height:7px;background:rgba(255,255,255,0.07);border-radius:4px;overflow:hidden;}
+    .pb-fill{height:100%;border-radius:4px;transition:width .5s ease;background:linear-gradient(90deg,#FBBF24,#F97316);}
+    .wc{font-size:.8rem;color:#475569;font-weight:800;flex-shrink:0;}
+    .word-stage{background:rgba(10,17,35,0.85);border:1.5px solid rgba(255,255,255,0.07);border-radius:26px;padding:44px 28px;text-align:center;margin-bottom:16px;min-height:190px;display:flex;flex-direction:column;align-items:center;justify-content:center;backdrop-filter:blur(16px);position:relative;overflow:hidden;}
+    .word-stage::after{content:'';position:absolute;inset:0;background:radial-gradient(ellipse at 50% 0%,rgba(251,191,36,0.04) 0%,transparent 65%);pointer-events:none;}
+    .phase-lbl{font-size:.72rem;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:#334155;margin-bottom:14px;}
+    .big-word{font-family:'Baloo 2',cursive;font-size:3.8rem;font-weight:800;color:#FBBF24;letter-spacing:.04em;animation:pop .35s ease;}
+    @keyframes pop{0%{transform:scale(.75);opacity:0;}65%{transform:scale(1.06);}100%{transform:scale(1);opacity:1;}}
+    .blanks{font-family:'Baloo 2',cursive;font-size:3.2rem;font-weight:800;letter-spacing:.25em;color:rgba(251,191,36,0.18);}
+    .hear-btn{margin-top:12px;background:rgba(251,191,36,0.08);border:1px solid rgba(251,191,36,0.22);border-radius:9px;padding:8px 18px;color:rgba(251,191,36,0.7);cursor:pointer;font-family:'Nunito',sans-serif;font-weight:800;font-size:.82rem;transition:all .2s;}
+    .hear-btn:hover{background:rgba(251,191,36,0.14);color:#FBBF24;}
+    .dots-row{display:flex;justify-content:center;gap:8px;margin:4px 0 12px;}
+    .dot{width:11px;height:11px;border-radius:50%;background:rgba(255,255,255,0.1);transition:all .2s;}
+    .dot.used{background:#F43F5E;}
+    .hint-box{background:rgba(168,85,247,0.08);border:1px solid rgba(168,85,247,0.22);border-radius:13px;padding:12px 16px;margin:0 0 12px;font-size:.88rem;color:#C4B5FD;text-align:center;font-style:italic;line-height:1.5;animation:pop .3s ease;}
+    .inp{width:100%;background:rgba(6,12,26,0.8);border:2.5px solid rgba(255,255,255,0.1);border-radius:15px;padding:17px 22px;font-family:'Baloo 2',cursive;font-size:2rem;font-weight:700;color:#F1F5F9;text-align:center;letter-spacing:.08em;outline:none;transition:border-color .2s,color .2s;margin-bottom:12px;}
+    .inp:focus{border-color:#FBBF24;}
+    .inp.correct{border-color:#10B981;color:#10B981;}
+    .inp.wrong{border-color:#F43F5E;color:#F43F5E;animation:shake .3s ease;}
+    @keyframes shake{0%,100%{transform:translateX(0);}25%{transform:translateX(-9px);}75%{transform:translateX(9px);}}
+    .check-btn{width:100%;padding:18px;background:linear-gradient(135deg,#FBBF24,#F59E0B);border:none;border-radius:15px;font-family:'Baloo 2',cursive;font-size:1.25rem;font-weight:800;color:#0D1117;cursor:pointer;transition:all .2s;letter-spacing:.01em;}
+    .check-btn:hover{transform:translateY(-2px);box-shadow:0 8px 26px rgba(251,191,36,0.35);}
+    .check-btn:active{transform:translateY(0);}
+    .check-btn:disabled{opacity:.45;cursor:not-allowed;transform:none;box-shadow:none;}
+
+    /* FEEDBACK OVERLAY */
+    .fb-overlay{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;z-index:90;pointer-events:none;}
+    .fb-badge{border-radius:22px;padding:26px 44px;text-align:center;animation:pop .35s ease;box-shadow:0 16px 48px rgba(0,0,0,0.4);}
+    .fb-badge.ok{background:linear-gradient(135deg,#059669,#10B981);}
+    .fb-badge.no{background:linear-gradient(135deg,#BE123C,#F43F5E);}
+    .fb-icon{font-size:2.8rem;line-height:1;margin-bottom:6px;}
+    .fb-txt{font-family:'Baloo 2',cursive;font-size:1.5rem;font-weight:800;color:white;}
+    .fb-stars{font-size:1.4rem;margin-top:4px;}
+
+    /* CONFETTI */
+    .cf{position:fixed;border-radius:3px;pointer-events:none;z-index:200;animation:cfall 2s ease-in forwards;}
+    @keyframes cfall{0%{transform:translateY(-10px) rotate(0deg);opacity:1;}100%{transform:translateY(100vh) rotate(720deg);opacity:0;}}
+
+    /* RESULTS */
+    .res-card{background:rgba(10,17,35,0.85);border:1.5px solid rgba(255,255,255,0.07);border-radius:26px;padding:30px 24px;margin:16px 0;backdrop-filter:blur(16px);}
+    .res-title{font-family:'Baloo 2',cursive;font-size:1.8rem;font-weight:800;color:#F1F5F9;margin:10px 0 4px;text-align:center;}
+    .score-num{font-family:'Baloo 2',cursive;font-size:4.5rem;font-weight:800;text-align:center;margin:12px 0;}
+    .ai-box{background:rgba(168,85,247,0.09);border:1px solid rgba(168,85,247,0.25);border-radius:15px;padding:16px;margin:14px 0;font-size:.95rem;line-height:1.65;color:#DDD6FE;}
+    .w-list{display:grid;gap:7px;margin-top:14px;}
+    .w-row{display:flex;align-items:center;gap:10px;background:rgba(6,12,26,0.5);border-radius:11px;padding:9px 14px;}
+    .w-name{font-family:'Baloo 2',cursive;font-size:1.05rem;font-weight:700;flex:1;}
+    .w-stars{font-size:.85rem;}
+    .act-btn{width:100%;padding:15px;border:none;border-radius:14px;font-family:'Baloo 2',cursive;font-size:1.15rem;font-weight:800;cursor:pointer;transition:all .2s;margin-bottom:10px;}
+    .act-btn:hover{transform:translateY(-2px);}
+    .act-btn.pri{background:linear-gradient(135deg,#FBBF24,#F59E0B);color:#0D1117;}
+    .act-btn.sec{background:rgba(15,23,42,0.7);border:1.5px solid rgba(255,255,255,0.08);color:#64748B;}
+    .ld{display:flex;gap:7px;justify-content:center;padding:8px 0;}
+    .ld-dot{width:9px;height:9px;border-radius:50%;background:#A855F7;animation:ldBounce 1.1s ease-in-out infinite;}
+    .ld-dot:nth-child(2){animation-delay:.18s;}.ld-dot:nth-child(3){animation-delay:.36s;}
+    @keyframes ldBounce{0%,100%{transform:translateY(0);opacity:.35;}50%{transform:translateY(-9px);opacity:1;}}
+
+    /* PROGRESS */
+    .pg-section{margin-bottom:22px;}
+    .pg-grade-title{font-family:'Baloo 2',cursive;font-size:.85rem;font-weight:800;letter-spacing:.08em;text-transform:uppercase;margin-bottom:10px;}
+    .pill-grid{display:flex;flex-wrap:wrap;gap:7px;}
+    .pill{background:rgba(15,23,42,0.7);border:1px solid rgba(255,255,255,0.07);border-radius:20px;padding:5px 13px;font-family:'Baloo 2',cursive;font-size:.9rem;font-weight:700;display:flex;align-items:center;gap:5px;}
+    .pill.s3{border-color:rgba(251,191,36,0.35);background:rgba(251,191,36,0.08);}
+    .pill.s2{border-color:rgba(96,165,250,0.3);background:rgba(96,165,250,0.07);}
+    .pill.s1{border-color:rgba(148,163,184,0.2);}
+    .pill-stars{font-size:.65rem;}
+    .sec-hdr{display:flex;align-items:center;gap:10px;padding-bottom:16px;}
+    .sec-title{font-family:'Baloo 2',cursive;font-size:1.05rem;font-weight:800;flex:1;text-align:center;}
+  `;
+
+  return (
+    <>
+      <style>{css}</style>
+
+      <div className="glow glow1" />
+      <div className="glow glow2" />
+
+      <div className="star-bg">
+        {STAR_POSITIONS.map(s => (
+          <div key={s.id} className="s" style={{
+            left: `${s.x}%`, top: `${s.y}%`,
+            width: s.size, height: s.size,
+            animationDelay: `${s.delay}s`
+          }} />
+        ))}
+      </div>
+
+      {confetti.map(p => (
+        <div key={p.id} className="cf" style={{
+          left: `${p.x}%`, top: "8%",
+          width: p.size, height: p.size,
+          background: p.color,
+          animationDelay: `${p.delay}s`
+        }} />
+      ))}
+
+      {feedback && phase === "feedback" && (
+        <div className="fb-overlay">
+          <div className={`fb-badge ${feedback.correct ? "ok" : "no"}`}>
+            <div className="fb-icon">
+              {feedback.correct ? "🎉" : feedback.revealed ? "📖" : "💪"}
+            </div>
+            <div className="fb-txt">
+              {feedback.correct ? "Correct!" : feedback.revealed ? `"${currentWord}"` : "Try Again!"}
+            </div>
+            {feedback.correct && (
+              <div className="fb-stars">{"⭐".repeat(feedback.stars)}</div>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div className="app">
+        <div className="wrap">
+
+          {/* ── HOME ── */}
+          {screen === "home" && (
+            <>
+              <div className="home-top">
+                <div className="logo-icon">✨</div>
+                <div className="title">Spelling Quest</div>
+                <div className="subtitle">Master sight words one star at a time</div>
+              </div>
+
+              <div className="grade-list">
+                {Object.entries(WORD_LISTS).map(([grade, words]) => {
+                  const { emoji, color, bg } = GRADE_META[grade];
+                  const earned = totalStars(grade);
+                  const max = words.length * 3;
+                  const pct = Math.round((earned / max) * 100);
+                  return (
+                    <div key={grade} className="grade-card"
+                      style={{ borderColor: `${color}28` }}
+                      onClick={() => startPractice(grade)}>
+                      <div className="g-emoji">{emoji}</div>
+                      <div className="g-info">
+                        <div className="g-name" style={{ color }}>{grade}</div>
+                        <div className="g-meta">{words.length} words · {pct}% mastered</div>
+                      </div>
+                      <div className="g-stars" style={{ color }}>
+                        {earned > 0 ? `⭐ ${earned}` : "→"}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {Object.keys(progress).length > 0 && (
+                <button className="prog-btn" onClick={() => setScreen("progress")}>
+                  📊 View All Progress
+                </button>
+              )}
+            </>
+          )}
+
+          {/* ── PRACTICE ── */}
+          {screen === "practice" && (
+            <>
+              <div className="prac-hdr">
+                <button className="back" onClick={() => {
+                  clearTimeout(timerRef.current);
+                  window.speechSynthesis?.cancel();
+                  setScreen("home");
+                }}>← Back</button>
+                <div className="pb-track">
+                  <div className="pb-fill" style={{ width: `${(idx / wordQueue.length) * 100}%` }} />
+                </div>
+                <div className="wc">{idx + 1}/{wordQueue.length}</div>
+              </div>
+
+              <div className="word-stage">
+                {phase === "show" && (
+                  <>
+                    <div className="phase-lbl">👀 Remember this word</div>
+                    <div className="big-word">{currentWord}</div>
+                    <button className="hear-btn" onClick={() => spellOut(currentWord)}>
+                      🔊 Hear it again
+                    </button>
+                  </>
+                )}
+                {(phase === "spell" || phase === "feedback") && (
+                  <>
+                    <div className="phase-lbl">✏️ Now spell it!</div>
+                    <div className="blanks">{"_ ".repeat(currentWord.length).trim()}</div>
+                    <button className="hear-btn" onClick={() => speak(currentWord)}>
+                      🔊 Hear the word
+                    </button>
+                  </>
+                )}
+              </div>
+
+              {(phase === "spell" || phase === "feedback") && (
+                <>
+                  <div className="dots-row">
+                    {[0, 1, 2].map(i => (
+                      <div key={i} className={`dot ${i < attempts ? "used" : ""}`} />
+                    ))}
+                  </div>
+
+                  {hintText && (
+                    <div className="hint-box">💡 {hintText}</div>
+                  )}
+
+                  <input
+                    ref={inputRef}
+                    className={`inp ${inputClass}`}
+                    value={input}
+                    onChange={e => setInput(e.target.value)}
+                    onKeyDown={e => e.key === "Enter" && handleSubmit()}
+                    placeholder="Type here…"
+                    disabled={phase === "feedback"}
+                    autoComplete="off" autoCorrect="off"
+                    autoCapitalize="off" spellCheck={false}
+                  />
+
+                  <button className="check-btn" onClick={handleSubmit}
+                    disabled={!input.trim() || phase === "feedback"}>
+                    Check It! ✓
+                  </button>
+                </>
+              )}
+            </>
+          )}
+
+          {/* ── RESULTS ── */}
+          {screen === "results" && (
+            <>
+              <div style={{ paddingTop: 16 }}>
+                <div className="res-card">
+                  <div style={{ textAlign: "center", fontSize: "3rem" }}>
+                    {sessionResults.filter(r => r.correct).length >= 8 ? "🏆"
+                      : sessionResults.filter(r => r.correct).length >= 5 ? "⭐" : "💪"}
+                  </div>
+                  <div className="res-title">Session Complete!</div>
+                  <div className="score-num" style={{
+                    color: sessionResults.filter(r => r.correct).length >= 7 ? "#10B981"
+                      : sessionResults.filter(r => r.correct).length >= 5 ? "#FBBF24" : "#F43F5E"
+                  }}>
+                    {sessionResults.filter(r => r.correct).length}
+                    <span style={{ fontSize: "2rem", color: "#334155" }}>
+                      /{sessionResults.length}
+                    </span>
+                  </div>
+
+                  {aiLoading
+                    ? <div className="ai-box"><div className="ld"><div className="ld-dot"/><div className="ld-dot"/><div className="ld-dot"/></div></div>
+                    : aiMsg && <div className="ai-box">{aiMsg}</div>
+                  }
+
+                  <div className="w-list">
+                    {sessionResults.map((r, i) => (
+                      <div key={i} className="w-row">
+                        <span>{r.correct ? "✅" : "❌"}</span>
+                        <span className="w-name">{r.word}</span>
+                        <span className="w-stars">
+                          {r.correct ? "⭐".repeat(r.stars) : ""}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <button className="act-btn pri" onClick={() => startPractice(selectedGrade)}>
+                  🔄 Practice Again
+                </button>
+                <button className="act-btn sec" onClick={() => setScreen("home")}>
+                  🏠 Choose Different Grade
+                </button>
+              </div>
+            </>
+          )}
+
+          {/* ── PROGRESS ── */}
+          {screen === "progress" && (
+            <>
+              <div className="sec-hdr">
+                <button className="back" onClick={() => setScreen("home")}>← Back</button>
+                <div className="sec-title">My Progress</div>
+                <div style={{ width: 60 }} />
+              </div>
+
+              {Object.entries(WORD_LISTS).map(([grade, words]) => {
+                const gp = progress[grade] || {};
+                const practiced = Object.keys(gp).filter(w => gp[w].stars > 0);
+                if (!practiced.length) return null;
+                const { color, emoji } = GRADE_META[grade];
+                return (
+                  <div key={grade} className="pg-section">
+                    <div className="pg-grade-title" style={{ color }}>
+                      {emoji} {grade} — {practiced.length}/{words.length} words
+                    </div>
+                    <div className="pill-grid">
+                      {words.filter(w => gp[w]?.stars > 0).map(w => {
+                        const s = gp[w].stars;
+                        return (
+                          <div key={w} className={`pill s${s}`}>
+                            <span>{w}</span>
+                            <span className="pill-stars" style={{ color: STAR_COLORS[s] }}>
+                              {"★".repeat(s)}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </>
+          )}
+
+        </div>
+      </div>
+    </>
+  );
+}
